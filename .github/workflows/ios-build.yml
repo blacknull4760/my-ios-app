@@ -1,4 +1,3 @@
-
 name: Build iOS IPA
 
 on:
@@ -28,13 +27,20 @@ jobs:
 
       - name: Package IPA
         run: |
-          mkdir -p Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/
-          zip -r MyPersonalApp.ipa Payload
+          set -euo pipefail
+          APP=build/ios/iphoneos/Runner.app
+          test -f "$APP/Info.plist"
+          test -f "$APP/Runner"
+          rm -rf Payload MyPersonalApp-unsigned.ipa
+          mkdir Payload
+          ditto "$APP" Payload/Runner.app
+          zip -qry MyPersonalApp-unsigned.ipa Payload
+          unzip -l MyPersonalApp-unsigned.ipa | head -30
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: MyPersonalApp-IPA
-          path: MyPersonalApp.ipa
+          path: MyPersonalApp-unsigned.ipa
+          if-no-files-found: error
           retention-days: 7
