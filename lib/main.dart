@@ -1,6 +1,8 @@
 
 import 'package:flutter/material.dart';
 
+import 'drive.dart';
+
 void main() {
   runApp(const MyPersonalApp());
 }
@@ -68,6 +70,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final pages = [
       const HomeContent(),
+      const DrivePage(),
       SettingsContent(
         isDark: widget.isDark,
         onThemeChanged: widget.onThemeChanged,
@@ -76,7 +79,7 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       body: SafeArea(
-        child: pages[selectedIndex],
+        child: IndexedStack(index: selectedIndex, children: pages),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selectedIndex,
@@ -88,6 +91,10 @@ class _HomePageState extends State<HomePage> {
             icon: Icon(Icons.home_outlined),
             selectedIcon: Icon(Icons.home_rounded),
             label: 'Home',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.navigation_outlined),
+            label: 'Lái xe',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),
