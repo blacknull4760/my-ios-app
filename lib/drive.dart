@@ -47,6 +47,11 @@ class _DrivePageState extends State<DrivePage> {
   Map? _target;
   List _suggestions = [];
   List _saved = [];
+  final _start = TextEditingController();
+  Map? _from; // null = vị trí hiện tại
+  bool _editingFrom = false, _noToll = false, _noFerry = false;
+  List<Map> _options = [];
+  int _picked = 0;
   Timer? _debounce;
   String _turn = '';
   DateTime _lastRoute = DateTime(2000);
@@ -130,6 +135,7 @@ class _DrivePageState extends State<DrivePage> {
     _debounce?.cancel();
     _sub?.cancel();
     _dest.dispose();
+    _start.dispose();
     super.dispose();
   }
 
@@ -428,7 +434,7 @@ class _DrivePageState extends State<DrivePage> {
     _debounce = Timer(const Duration(milliseconds: 800), () async {
       try {
         final found = await _places(text);
-        if (mounted && text == _dest.text) {
+        if (mounted && text == (_editingFrom ? _start : _dest).text) {
           setState(() => _suggestions = found);
         }
       } catch (e) {
@@ -439,12 +445,30 @@ class _DrivePageState extends State<DrivePage> {
 
   void _select(Map place) {
     _debounce?.cancel();
+    if (_editingFrom) {
+      _start.text = place['name'];
+      _remember(place);
+      setState(() {
+        _from = place;
+        _editingFrom = false;
+        _suggestions = [];
+      });
+      if (_dest.text.isNotEmpty) _navigate();
+      return;
+    }
     _dest.text = place['name'];
     _remember(place);
     setState(() => _suggestions = []);
     _navigate(null, place);
   }
 
+  Future<Map> _find(String text) async {
+    final found = await _places(text);
+    if (found.isEmpty) throw Exception('Không tìm thấy: $text');
+    return found.first as Map;
+  }
+
+  // from != null: tự tìm lại đường khi đi lệch.
   Future<void> _navigate([Position? from, Map? chosen]) async {
     final typed = _dest.text.trim();
     if (from != null ? _target == null : chosen == null && typed.isEmpty) {
@@ -453,14 +477,15 @@ class _DrivePageState extends State<DrivePage> {
     FocusManager.instance.primaryFocus?.unfocus();
     _lastRoute = DateTime.now();
     try {
-      if (_sub == null) await _toggle();
-      if (_sub == null) return;
-      final p = from ?? await Geolocator.getCurrentPosition();
-      var target = from != null ? _target : chosen;
-      if (target == null) {
-        final found = await _places(typed);
-        if (found.isEmpty) throw Exception('Không tìm thấy địa chỉ này');
-        target = found.first as Map;
+      final target = from != null ? _target! : chosen ?? await _find(typed);
+      Map origin;
+      final startText = _start.text.trim();
+      if (from == null && startText.isNotEmpty) {
+        origin = _from ?? await _find(startText);
+        _from = origin;
+      } else {
+        final p = from ?? await Geolocator.getCurrentPosition();
+        origin = {'lat': p.latitude, 'lon': p.longitude};
       }
       final r = await http
           .post(
@@ -468,41 +493,43 @@ class _DrivePageState extends State<DrivePage> {
             headers: {..._agent, 'Content-Type': 'application/json'},
             body: jsonEncode({
               'locations': [
-                {'lat': p.latitude, 'lon': p.longitude},
+                {'lat': origin['lat'], 'lon': origin['lon']},
                 {'lat': target['lat'], 'lon': target['lon']},
               ],
               'costing': _moto ? 'motor_scooter' : 'auto',
+              'costing_options': {
+                _moto ? 'motor_scooter' : 'auto': {
+                  if (_noToll) 'use_tolls': 0,
+                  if (_noFerry) 'use_ferry': 0,
+                }
+              },
+              'alternates': 2,
               'units': 'kilometers',
             }),
           )
           .timeout(const Duration(seconds: 20));
       final data = jsonDecode(utf8.decode(r.bodyBytes));
       if (r.statusCode != 200) throw Exception(data['error'] ?? r.statusCode);
-      final trip = data['trip'];
-      final leg = trip['legs'][0];
-      final route = _decode(leg['shape']);
+      final options = <Map>[
+        for (final item in [data, ...(data['alternates'] ?? [])])
+          _toOption(item['trip'])
+      ];
+      if (!mounted) return;
       setState(() {
         _suggestions = [];
         _target = target;
-        _route = route;
-        _steps = [
-          for (final m in leg['maneuvers'])
-            _toStep(m, route[m['begin_shape_index']])
-        ];
-        _step = _steps.length > 1 ? 1 : 0;
-        _spoken = -1;
-        _closest = double.infinity;
-        _total = (trip['summary']['length'] * 1000).round();
-        _left = _total;
-        _toTurn = _steps.first['distanceMeters'];
-        _seconds = (trip['summary']['time'] as num).round();
+        _options = options;
+        _picked = 0;
         _turn = '';
       });
-      _say(_steps.first['navigationInstruction']['instructions']);
+      if (from != null) {
+        await _begin();
+      } else {
+        _preview();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _turn = 'Không tìm được đường');
-      // Chỉ bật hộp thoại khi người dùng tự tìm, không bật khi tự tìm lại.
       if (from == null) {
         showDialog<void>(
           context: context,
@@ -518,6 +545,50 @@ class _DrivePageState extends State<DrivePage> {
         );
       }
     }
+  }
+
+  Map _toOption(Map trip) {
+    final leg = trip['legs'][0];
+    final route = _decode(leg['shape']);
+    return {
+      'route': route,
+      'steps': [
+        for (final m in leg['maneuvers'])
+          _toStep(m, route[m['begin_shape_index']])
+      ],
+      'total': (trip['summary']['length'] * 1000).round(),
+      'seconds': (trip['summary']['time'] as num).round(),
+    };
+  }
+
+  // Thu bản đồ cho vừa tuyến đang chọn.
+  void _preview() {
+    if (!_ready || _options.isEmpty) return;
+    _followMe = false;
+    _controller.fitCamera(CameraFit.coordinates(
+      coordinates: _options[_picked]['route'] as List<LatLng>,
+      padding: const EdgeInsets.fromLTRB(40, 200, 40, 240),
+    ));
+  }
+
+  Future<void> _begin() async {
+    if (_sub == null) await _toggle();
+    if (_sub == null || _options.isEmpty) return;
+    final option = _options[_picked];
+    setState(() {
+      _route = option['route'] as List<LatLng>;
+      _steps = option['steps'] as List;
+      _options = [];
+      _followMe = true;
+      _step = _steps.length > 1 ? 1 : 0;
+      _spoken = -1;
+      _closest = double.infinity;
+      _total = option['total'];
+      _left = _total;
+      _toTurn = _steps.first['distanceMeters'];
+      _seconds = option['seconds'];
+    });
+    _say(_steps.first['navigationInstruction']['instructions']);
   }
 
   // Đổi chỉ dẫn của Valhalla sang tiếng Việt.
@@ -704,6 +775,9 @@ class _DrivePageState extends State<DrivePage> {
       _route = [];
       _steps = [];
       _target = null;
+      _options = [];
+      _from = null;
+      _start.clear();
       _turn = '';
       _dest.clear();
     });
@@ -776,6 +850,19 @@ class _DrivePageState extends State<DrivePage> {
             if (_route.isNotEmpty)
               PolylineLayer(polylines: [
                 Polyline(points: _route, color: Colors.blue, strokeWidth: 6),
+              ]),
+            if (_options.isNotEmpty)
+              PolylineLayer(polylines: [
+                for (var i = 0; i < _options.length; i++)
+                  if (i != _picked)
+                    Polyline(
+                        points: _options[i]['route'] as List<LatLng>,
+                        color: Colors.grey,
+                        strokeWidth: 5),
+                Polyline(
+                    points: _options[_picked]['route'] as List<LatLng>,
+                    color: Colors.blue,
+                    strokeWidth: 7),
               ]),
             MarkerLayer(markers: [
               for (final c in _cameras)
@@ -863,16 +950,45 @@ class _DrivePageState extends State<DrivePage> {
               child: Column(
                 children: [
                   TextField(
+                    controller: _start,
+                    onTap: () {
+                      _editingFrom = true;
+                      setState(() => _suggestions = _saved);
+                    },
+                    onChanged: (text) {
+                      _editingFrom = true;
+                      _from = null;
+                      _search(text);
+                    },
+                    decoration: InputDecoration(
+                      hintText: 'Vị trí của tôi',
+                      prefixIcon: const Icon(Icons.trip_origin),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.my_location),
+                        onPressed: () => setState(() {
+                          _start.clear();
+                          _from = null;
+                          _suggestions = [];
+                        }),
+                      ),
+                    ),
+                  ),
+                  TextField(
                     controller: _dest,
                     textInputAction: TextInputAction.search,
-                    onChanged: _search,
+                    onChanged: (text) {
+                      _editingFrom = false;
+                      _search(text);
+                    },
                     onTap: () {
+                      _editingFrom = false;
                       if (_dest.text.isEmpty) {
                         setState(() => _suggestions = _saved);
                       }
                     },
                     decoration: InputDecoration(
                       hintText: 'Nhập điểm đến',
+                      prefixIcon: const Icon(Icons.flag),
                       suffixIcon: IconButton(
                         icon: const Icon(Icons.search),
                         onPressed: _navigate,
@@ -939,6 +1055,21 @@ class _DrivePageState extends State<DrivePage> {
                           ),
                       ],
                     ),
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      FilterChip(
+                        label: const Text('Tránh trạm thu phí'),
+                        selected: _noToll,
+                        onSelected: (v) => setState(() => _noToll = v),
+                      ),
+                      FilterChip(
+                        label: const Text('Tránh phà'),
+                        selected: _noFerry,
+                        onSelected: (v) => setState(() => _noFerry = v),
+                      ),
+                    ],
                   ),
                   SegmentedButton<bool>(
                     segments: const [
@@ -1008,6 +1139,46 @@ class _DrivePageState extends State<DrivePage> {
             child: Text(_sub == null ? 'Bật cảnh báo' : 'Tắt cảnh báo'),
           ),
         ),
+        if (_options.isNotEmpty)
+          Positioned(
+            left: 8,
+            right: 8,
+            bottom: 8,
+            child: Card(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < _options.length; i++)
+                    ListTile(
+                      dense: true,
+                      selected: i == _picked,
+                      leading: Icon(i == _picked
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_off),
+                      title: Text(
+                          'Tuyến ${i + 1}: ${_meters(_options[i]['total'])} · '
+                          '${(_options[i]['seconds'] / 60).ceil()} phút'),
+                      onTap: () {
+                        setState(() => _picked = i);
+                        _preview();
+                      },
+                    ),
+                  OverflowBar(
+                    children: [
+                      TextButton(
+                          onPressed: _stopRoute, child: const Text('Hủy')),
+                      FilledButton(
+                        onPressed: _start.text.isEmpty ? _begin : null,
+                        child: Text(_start.text.isEmpty
+                            ? 'Bắt đầu'
+                            : 'Chỉ xem trước'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }
