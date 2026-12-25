@@ -23,13 +23,9 @@ jobs:
         run: flutter pub get
 
       - name: Build iOS
-        env:
-          MAPS_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
         run: |
-          test -n "$MAPS_KEY" || { echo "Thieu secret GOOGLE_MAPS_API_KEY"; exit 1; }
-          /usr/libexec/PlistBuddy -c "Add :GMSApiKey string $MAPS_KEY" ios/Runner/Info.plist
           ruby ios/add_widget.rb
-          flutter build ios --config-only --release --no-codesign --dart-define=GOOGLE_MAPS_API_KEY="$MAPS_KEY"
+          flutter build ios --config-only --release --no-codesign
           set -o pipefail
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
             -configuration Release -sdk iphoneos \

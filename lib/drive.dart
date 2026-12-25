@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show exit;
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -7,10 +8,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 
 const _activity = MethodChannel('speed_activity');
-const _key = String.fromEnvironment('GOOGLE_MAPS_API_KEY');
+const _agent = {'User-Agent': 'MyPersonalApp/1.0'};
 
 class DrivePage extends StatefulWidget {
   const DrivePage({super.key});
@@ -25,13 +27,18 @@ class _DrivePageState extends State<DrivePage> {
   List _elements = [];
   List _myCameras = [];
   int? _cameraAt;
+  bool _mute = false, _showBubble = true, _followMe = true;
+  double _size = 92;
+  int _tolerance = 2;
   String _sent = '';
   Position? _fetchedAt;
   DateTime _lastTry = DateTime(2000), _lastOver = DateTime(2000);
   final _warned = <int>{};
   bool _moto = true, _busy = false;
   int _speed = 0;
-  GoogleMapController? _map;
+  final _controller = MapController();
+  bool _ready = false;
+  LatLng? _here;
   List<LatLng> _route = [];
   List _steps = [];
   int _step = 0, _spoken = -1, _toTurn = 0, _left = 0, _total = 1, _seconds = 0;
@@ -112,7 +119,7 @@ class _DrivePageState extends State<DrivePage> {
       IosTextToSpeechAudioMode.voicePrompt,
     );
     await _tts.setLanguage('vi-VN');
-    await _tts.speak('Đã bật cảnh báo tốc độ');
+    _say('Đã bật cảnh báo tốc độ');
     _sub = Geolocator.getPositionStream(
       locationSettings: AppleSettings(
         accuracy: LocationAccuracy.bestForNavigation,
@@ -207,12 +214,12 @@ class _DrivePageState extends State<DrivePage> {
     final limit = fresh ? _findLimit(p) : null;
 
     if (limit != null && limit != _limit) {
-      _tts.speak('Giới hạn $limit');
+      _say('Giới hạn $limit');
     } else if (limit != null &&
-        speed > limit + 2 &&
+        speed > limit + _tolerance &&
         DateTime.now().difference(_lastOver).inSeconds > 10) {
       _lastOver = DateTime.now();
-      _tts.speak('Bạn đang quá tốc độ');
+      _say('Bạn đang quá tốc độ');
     }
 
     int? nearest;
@@ -231,16 +238,12 @@ class _DrivePageState extends State<DrivePage> {
         nearest = d.round();
       }
       if (d < 400 && ahead && p.speed > 3 && _warned.add(c['id'])) {
-        _tts.speak('Phía trước có camera tốc độ');
+        _say('Phía trước có camera tốc độ');
       }
     }
 
-    _map?.animateCamera(CameraUpdate.newCameraPosition(CameraPosition(
-      target: LatLng(p.latitude, p.longitude),
-      zoom: 17,
-      tilt: 45,
-      bearing: max(p.heading, 0),
-    )));
+    _here = LatLng(p.latitude, p.longitude);
+    if (_followMe && _ready) _controller.move(_here!, 17);
     _follow(p);
 
     setState(() {
@@ -262,50 +265,47 @@ class _DrivePageState extends State<DrivePage> {
     }
   }
 
+  Future<List> _places(String text) async {
+    final p = await Geolocator.getLastKnownPosition();
+    final uri = Uri.https('photon.komoot.io', '/api/', {
+      'q': text,
+      'limit': '6',
+      'bbox': '102.1,8.1,109.6,23.4',
+      if (p != null) 'lat': '${p.latitude}',
+      if (p != null) 'lon': '${p.longitude}',
+    });
+    final r = await http
+        .get(uri, headers: _agent)
+        .timeout(const Duration(seconds: 10));
+    if (r.statusCode != 200) throw Exception('Lỗi ${r.statusCode}');
+    final data = jsonDecode(utf8.decode(r.bodyBytes));
+    return [
+      for (final f in data['features'])
+        {
+          'name': <String>{
+            for (final k in [
+              'name', 'housenumber', 'street', 'district', 'city', 'state'
+            ])
+              if (f['properties'][k] != null) '${f['properties'][k]}'
+          }.join(', '),
+          'lat': f['geometry']['coordinates'][1],
+          'lon': f['geometry']['coordinates'][0],
+        }
+    ];
+  }
+
   void _search(String text) {
     _debounce?.cancel();
     if (text.trim().length < 3) {
       setState(() => _suggestions = []);
       return;
     }
-    // Đợi ngừng gõ rồi mới hỏi Google để tiết kiệm lượt.
-    _debounce = Timer(const Duration(milliseconds: 600), () async {
+    _debounce = Timer(const Duration(milliseconds: 800), () async {
       try {
-        final p = await Geolocator.getLastKnownPosition();
-        final r = await http
-            .post(
-              Uri.parse(
-                  'https://places.googleapis.com/v1/places:autocomplete'),
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Goog-Api-Key': _key,
-              },
-              body: jsonEncode({
-                'input': text,
-                'languageCode': 'vi',
-                'includedRegionCodes': ['vn'],
-                if (p != null)
-                  'locationBias': {
-                    'circle': {
-                      'center': {
-                        'latitude': p.latitude,
-                        'longitude': p.longitude
-                      },
-                      'radius': 50000.0,
-                    }
-                  },
-              }),
-            )
-            .timeout(const Duration(seconds: 10));
-        final data = jsonDecode(utf8.decode(r.bodyBytes));
-        if (r.statusCode != 200) {
-          throw Exception(data['error']?['message'] ?? r.statusCode);
+        final found = await _places(text);
+        if (mounted && text == _dest.text) {
+          setState(() => _suggestions = found);
         }
-        if (!mounted || text != _dest.text) return;
-        setState(() => _suggestions = [
-              for (final item in data['suggestions'] ?? [])
-                if (item['placePrediction'] != null) item['placePrediction']
-            ]);
       } catch (e) {
         if (mounted) setState(() => _turn = 'Lỗi tìm địa chỉ: $e');
       }
@@ -314,75 +314,124 @@ class _DrivePageState extends State<DrivePage> {
 
   void _select(Map place) {
     _debounce?.cancel();
-    _dest.text = place['text']['text'];
+    _dest.text = place['name'];
     setState(() => _suggestions = []);
-    _navigate(null, {'placeId': place['placeId']});
+    _navigate(null, place);
   }
 
   Future<void> _navigate([Position? from, Map? chosen]) async {
     final typed = _dest.text.trim();
-    final target = from != null
-        ? _target
-        : chosen ?? (typed.isEmpty ? null : {'address': typed});
-    if (target == null) return;
+    if (from != null ? _target == null : chosen == null && typed.isEmpty) {
+      return;
+    }
     FocusManager.instance.primaryFocus?.unfocus();
     _lastRoute = DateTime.now();
     try {
       if (_sub == null) await _toggle();
       if (_sub == null) return;
       final p = from ?? await Geolocator.getCurrentPosition();
+      var target = from != null ? _target : chosen;
+      if (target == null) {
+        final found = await _places(typed);
+        if (found.isEmpty) throw Exception('Không tìm thấy địa chỉ này');
+        target = found.first as Map;
+      }
       final r = await http
           .post(
-            Uri.parse(
-                'https://routes.googleapis.com/directions/v2:computeRoutes'),
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Goog-Api-Key': _key,
-              'X-Goog-FieldMask': 'routes.polyline.encodedPolyline,'
-                  'routes.legs.steps.navigationInstruction,'
-                  'routes.legs.steps.startLocation,'
-                  'routes.legs.steps.distanceMeters,'
-                  'routes.distanceMeters,routes.duration',
-            },
+            Uri.parse('https://valhalla1.openstreetmap.de/route'),
+            headers: {..._agent, 'Content-Type': 'application/json'},
             body: jsonEncode({
-              'origin': {
-                'location': {
-                  'latLng': {
-                    'latitude': p.latitude,
-                    'longitude': p.longitude
-                  }
-                }
-              },
-              'destination': target,
-              'travelMode': _moto ? 'TWO_WHEELER' : 'DRIVE',
-              'languageCode': 'vi',
-              'regionCode': 'vn',
+              'locations': [
+                {'lat': p.latitude, 'lon': p.longitude},
+                {'lat': target['lat'], 'lon': target['lon']},
+              ],
+              'costing': _moto ? 'motor_scooter' : 'auto',
+              'units': 'kilometers',
             }),
           )
           .timeout(const Duration(seconds: 20));
       final data = jsonDecode(utf8.decode(r.bodyBytes));
-      if (r.statusCode != 200) {
-        throw Exception(data['error']?['message'] ?? r.statusCode);
-      }
-      final route = data['routes'][0];
+      if (r.statusCode != 200) throw Exception(data['error'] ?? r.statusCode);
+      final trip = data['trip'];
+      final leg = trip['legs'][0];
+      final route = _decode(leg['shape']);
       setState(() {
+        _suggestions = [];
         _target = target;
-        _route = _decode(route['polyline']['encodedPolyline']);
-        _steps = route['legs'][0]['steps'];
+        _route = route;
+        _steps = [
+          for (final m in leg['maneuvers'])
+            _toStep(m, route[m['begin_shape_index']])
+        ];
         _step = _steps.length > 1 ? 1 : 0;
         _spoken = -1;
         _closest = double.infinity;
-        _total = route['distanceMeters'] ?? 1;
+        _total = (trip['summary']['length'] * 1000).round();
         _left = _total;
-        _toTurn = _steps.first['distanceMeters'] ?? 0;
-        _seconds = int.parse('${route['duration']}'.replaceAll('s', ''));
+        _toTurn = _steps.first['distanceMeters'];
+        _seconds = (trip['summary']['time'] as num).round();
         _turn = '';
       });
-      final first = _steps.first['navigationInstruction']?['instructions'];
-      if (first != null) _tts.speak(first);
+      _say(_steps.first['navigationInstruction']['instructions']);
     } catch (e) {
-      if (mounted) setState(() => _turn = 'Không tìm được đường: $e');
+      if (!mounted) return;
+      setState(() => _turn = 'Không tìm được đường');
+      // Chỉ bật hộp thoại khi người dùng tự tìm, không bật khi tự tìm lại.
+      if (from == null) {
+        showDialog<void>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('Không tìm được đường'),
+            content: SingleChildScrollView(child: SelectableText('$e')),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(c),
+                  child: const Text('Đóng')),
+            ],
+          ),
+        );
+      }
     }
+  }
+
+  // Đổi chỉ dẫn của Valhalla sang tiếng Việt.
+  Map _toStep(Map m, LatLng at) {
+    const turns = {
+      9: ('Chếch phải', 'TURN_SLIGHT_RIGHT'),
+      10: ('Rẽ phải', 'TURN_RIGHT'),
+      11: ('Ngoặt phải', 'TURN_SHARP_RIGHT'),
+      12: ('Quay đầu', 'UTURN_RIGHT'),
+      13: ('Quay đầu', 'UTURN_LEFT'),
+      14: ('Ngoặt trái', 'TURN_SHARP_LEFT'),
+      15: ('Rẽ trái', 'TURN_LEFT'),
+      16: ('Chếch trái', 'TURN_SLIGHT_LEFT'),
+      18: ('Vào nhánh bên phải', 'RAMP_RIGHT'),
+      19: ('Vào nhánh bên trái', 'RAMP_LEFT'),
+      20: ('Ra ở lối bên phải', 'RAMP_RIGHT'),
+      21: ('Ra ở lối bên trái', 'RAMP_LEFT'),
+      23: ('Đi về bên phải', 'KEEP_RIGHT'),
+      24: ('Đi về bên trái', 'KEEP_LEFT'),
+      26: ('Vào vòng xoay', 'ROUNDABOUT'),
+      27: ('Ra khỏi vòng xoay', 'ROUNDABOUT'),
+    };
+    final type = m['type'] as int;
+    final turn = type >= 4 && type <= 6
+        ? ('Đến điểm đến', 'ARRIVE')
+        : turns[type] ?? ('Đi thẳng', 'STRAIGHT');
+    final road = (m['street_names'] as List?)?.first;
+    final exit = type == 26 ? m['roundabout_exit_count'] : null;
+    return {
+      'startLocation': {
+        'latLng': {'latitude': at.latitude, 'longitude': at.longitude}
+      },
+      'distanceMeters': ((m['length'] as num) * 1000).round(),
+      'navigationInstruction': {
+        'instructions': '${turn.$1}'
+            '${exit == null ? '' : ', đi lối ra thứ $exit'}'
+            '${road == null ? '' : ' vào $road'}',
+        'maneuver': turn.$2,
+      },
+    };
   }
 
   List<LatLng> _decode(String text) {
@@ -401,7 +450,7 @@ class _DrivePageState extends State<DrivePage> {
     while (i < text.length) {
       lat += next();
       lng += next();
-      points.add(LatLng(lat / 1e5, lng / 1e5));
+      points.add(LatLng(lat / 1e6, lng / 1e6));
     }
     return points;
   }
@@ -412,7 +461,7 @@ class _DrivePageState extends State<DrivePage> {
     final toEnd = Geolocator.distanceBetween(
         p.latitude, p.longitude, end.latitude, end.longitude);
     if (toEnd < 40) {
-      _tts.speak('Bạn đã đến nơi');
+      _say('Bạn đã đến nơi');
       _stopRoute();
       return;
     }
@@ -425,7 +474,7 @@ class _DrivePageState extends State<DrivePage> {
       final text = _steps[_step]['navigationInstruction']?['instructions'];
       if (d < 150 && _spoken != _step && text != null) {
         _spoken = _step;
-        _tts.speak(text);
+        _say(text);
       }
       // Đã qua ngã rẽ: chuyển sang chỉ dẫn kế tiếp.
       if (d < 30 || (_closest < 80 && d > _closest + 40)) {
@@ -449,6 +498,73 @@ class _DrivePageState extends State<DrivePage> {
       if (_toSegment(p, point(_route[i]), point(_route[i + 1])) < 70) return;
     }
     _navigate(p);
+  }
+
+  void _say(String text) {
+    if (!_mute) _tts.speak(text);
+  }
+
+  Future<void> _quit() async {
+    await _sub?.cancel();
+    await _activity.invokeMethod('end');
+    exit(0);
+  }
+
+  void _openTools() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => StatefulBuilder(builder: (c, refresh) {
+        void change(VoidCallback fn) {
+          setState(fn);
+          refresh(() {});
+        }
+
+        Widget toggle(String label, bool value, void Function(bool) set) =>
+            SwitchListTile(
+              title: Text(label),
+              value: value,
+              onChanged: (v) => change(() => set(v)),
+            );
+
+        return SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                toggle('Tắt giọng đọc', _mute, (v) => _mute = v),
+                toggle('Hiện bong bóng', _showBubble, (v) => _showBubble = v),
+                Text('Cỡ bong bóng: ${_size.round()}'),
+                Slider(
+                  min: 72,
+                  max: 140,
+                  value: _size,
+                  onChanged: (v) => change(() => _size = v),
+                ),
+                Text('Đọc cảnh báo khi vượt hơn $_tolerance km/h'),
+                Slider(
+                  max: 10,
+                  divisions: 10,
+                  value: _tolerance.toDouble(),
+                  onChanged: (v) => change(() => _tolerance = v.round()),
+                ),
+                TextButton(
+                  onPressed: () =>
+                      change(() => _bubble = const Offset(16, 190)),
+                  child: const Text('Đặt lại vị trí bong bóng'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.power_settings_new,
+                      color: Colors.red),
+                  title: const Text('Thoát app'),
+                  onTap: _quit,
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
+    );
   }
 
   void _stopRoute() {
@@ -495,35 +611,55 @@ class _DrivePageState extends State<DrivePage> {
 
   @override
   Widget build(BuildContext context) {
-    if (_key.isEmpty) {
-      return const Center(child: Text('Chưa có Google Maps API key'));
-    }
     final over = _limit != null && _speed > _limit!;
     return Stack(
       children: [
-        GoogleMap(
-          initialCameraPosition:
-              const CameraPosition(target: LatLng(10.98, 106.65), zoom: 11),
-          onMapCreated: (c) => _map = c,
-          myLocationEnabled: _sub != null,
-          padding: const EdgeInsets.only(top: 170, bottom: 60),
-          markers: {
-            for (final c in _cameras)
-              Marker(
-                markerId: MarkerId('${c['id']}'),
-                position: LatLng(c['lat'], c['lon']),
-                infoWindow: const InfoWindow(title: 'Camera tốc độ'),
-              ),
-          },
-          polylines: {
-            Polyline(
-              polylineId: const PolylineId('route'),
-              points: _route,
-              color: Colors.blue,
-              width: 6,
+        FlutterMap(
+          mapController: _controller,
+          options: MapOptions(
+            initialCenter: const LatLng(10.98, 106.65),
+            initialZoom: 12,
+            onMapReady: () => _ready = true,
+            onPositionChanged: (camera, byHand) {
+              if (byHand) _followMe = false;
+            },
+          ),
+          children: [
+            TileLayer(
+              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+              userAgentPackageName: 'com.personal.myIosApp',
             ),
-          },
+            if (_route.isNotEmpty)
+              PolylineLayer(polylines: [
+                Polyline(points: _route, color: Colors.blue, strokeWidth: 6),
+              ]),
+            MarkerLayer(markers: [
+              for (final c in _cameras)
+                Marker(
+                  point: LatLng(c['lat'], c['lon']),
+                  child: const Icon(Icons.photo_camera, color: Colors.red),
+                ),
+              if (_route.isNotEmpty)
+                Marker(
+                  point: _route.last,
+                  child: const Icon(Icons.flag, color: Colors.green, size: 30),
+                ),
+              if (_here != null)
+                Marker(
+                  point: _here!,
+                  child: const Icon(Icons.my_location,
+                      color: Colors.blue, size: 30),
+                ),
+            ]),
+          ],
         ),
+        const Positioned(
+          right: 4,
+          bottom: 0,
+          child: Text('© OpenStreetMap contributors',
+              style: TextStyle(fontSize: 10, color: Colors.black)),
+        ),
+        if (_showBubble)
         Positioned(
           left: _bubble.dx,
           top: _bubble.dy,
@@ -531,19 +667,20 @@ class _DrivePageState extends State<DrivePage> {
             onPanUpdate: (d) => setState(() {
               final size = MediaQuery.sizeOf(context);
               _bubble = Offset(
-                (_bubble.dx + d.delta.dx).clamp(0.0, size.width - 92),
+                (_bubble.dx + d.delta.dx).clamp(0.0, size.width - _size),
                 (_bubble.dy + d.delta.dy).clamp(0.0, size.height - 300),
               );
             }),
             child: Container(
-              width: 92,
-              height: 92,
+              width: _size,
+              height: _size,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: over ? Colors.red : Colors.white,
                 border: Border.all(color: Colors.red, width: 6),
               ),
-              child: Column(
+              child: FittedBox(
+                child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
@@ -560,6 +697,7 @@ class _DrivePageState extends State<DrivePage> {
                         color: over ? Colors.white : Colors.black87),
                   ),
                 ],
+              ),
               ),
             ),
           ),
@@ -597,7 +735,7 @@ class _DrivePageState extends State<DrivePage> {
                             ListTile(
                               dense: true,
                               leading: const Icon(Icons.place_outlined),
-                              title: Text(place['text']['text']),
+                              title: Text(place['name']),
                               onTap: () => _select(place),
                             ),
                         ],
@@ -633,6 +771,33 @@ class _DrivePageState extends State<DrivePage> {
               ),
             ),
           ),
+        Positioned(
+          right: 8,
+          bottom: 140,
+          child: Column(
+            children: [
+              for (final b in <(IconData, VoidCallback)>[
+                (
+                  Icons.my_location,
+                  () async {
+                    _followMe = true;
+                    if (_sub == null) await _toggle();
+                  }
+                ),
+                (
+                  _mute ? Icons.volume_off : Icons.volume_up,
+                  () => setState(() => _mute = !_mute)
+                ),
+                (Icons.tune, _openTools),
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: IconButton.filled(
+                      onPressed: b.$2, icon: Icon(b.$1)),
+                ),
+            ],
+          ),
+        ),
         Positioned(
           left: 16,
           bottom: 16,
