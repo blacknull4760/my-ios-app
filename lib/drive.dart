@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
-import 'package:url_launcher/url_launcher.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+
+const _key = String.fromEnvironment('GOOGLE_MAPS_API_KEY');
 
 class DrivePage extends StatefulWidget {
   const DrivePage({super.key});
@@ -24,6 +26,14 @@ class _DrivePageState extends State<DrivePage> {
   final _warned = <int>{};
   bool _moto = true, _busy = false;
   int _speed = 0;
+  GoogleMapController? _map;
+  List<LatLng> _route = [];
+  List _steps = [];
+  int _step = 0;
+  String? _target;
+  String _turn = '';
+  DateTime _lastRoute = DateTime(2000);
+  Offset _bubble = const Offset(16, 190);
   int? _limit;
   String _status = 'Chưa bật cảnh báo';
 
@@ -178,6 +188,14 @@ class _DrivePageState extends State<DrivePage> {
       }
     }
 
+    _map?.animateCamera(CameraUpdate.newCameraPosition(CameraPosition(
+      target: LatLng(p.latitude, p.longitude),
+      zoom: 17,
+      tilt: 45,
+      bearing: max(p.heading, 0),
+    )));
+    _follow(p);
+
     setState(() {
       _speed = speed;
       _limit = limit;
@@ -185,65 +203,214 @@ class _DrivePageState extends State<DrivePage> {
     });
   }
 
-  Future<void> _navigate() async {
-    final text = _dest.text.trim();
-    if (text.isEmpty) return;
-    if (_sub == null) await _toggle();
-    final uri = Uri.https('www.google.com', '/maps/dir/', {
-      'api': '1',
-      'destination': text,
-      'travelmode': _moto ? 'two-wheeler' : 'driving',
-      'dir_action': 'navigate',
-    });
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  Future<void> _navigate([Position? from]) async {
+    final target = from == null ? _dest.text.trim() : _target;
+    if (target == null || target.isEmpty) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    _lastRoute = DateTime.now();
+    try {
+      if (_sub == null) await _toggle();
+      if (_sub == null) return;
+      final p = from ?? await Geolocator.getCurrentPosition();
+      final r = await http
+          .post(
+            Uri.parse(
+                'https://routes.googleapis.com/directions/v2:computeRoutes'),
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Goog-Api-Key': _key,
+              'X-Goog-FieldMask': 'routes.polyline.encodedPolyline,'
+                  'routes.legs.steps.navigationInstruction,'
+                  'routes.legs.steps.startLocation',
+            },
+            body: jsonEncode({
+              'origin': {
+                'location': {
+                  'latLng': {
+                    'latitude': p.latitude,
+                    'longitude': p.longitude
+                  }
+                }
+              },
+              'destination': {'address': target},
+              'travelMode': _moto ? 'TWO_WHEELER' : 'DRIVE',
+              'languageCode': 'vi',
+              'regionCode': 'vn',
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+      final data = jsonDecode(utf8.decode(r.bodyBytes));
+      if (r.statusCode != 200) {
+        throw Exception(data['error']?['message'] ?? r.statusCode);
+      }
+      final route = data['routes'][0];
+      setState(() {
+        _target = target;
+        _route = _decode(route['polyline']['encodedPolyline']);
+        _steps = route['legs'][0]['steps'];
+        _step = 0;
+        _turn = '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _turn = 'Không tìm được đường: $e');
+    }
+  }
+
+  List<LatLng> _decode(String text) {
+    var i = 0, lat = 0, lng = 0;
+    int next() {
+      var shift = 0, value = 0, b = 0;
+      do {
+        b = text.codeUnitAt(i++) - 63;
+        value |= (b & 31) << shift;
+        shift += 5;
+      } while (b >= 32);
+      return value.isOdd ? ~(value >> 1) : value >> 1;
+    }
+
+    final points = <LatLng>[];
+    while (i < text.length) {
+      lat += next();
+      lng += next();
+      points.add(LatLng(lat / 1e5, lng / 1e5));
+    }
+    return points;
+  }
+
+  void _follow(Position p) {
+    // Đọc hướng dẫn khi còn cách ngã rẽ dưới 150 m.
+    if (_step < _steps.length) {
+      final at = _steps[_step]['startLocation']['latLng'];
+      final d = Geolocator.distanceBetween(
+          p.latitude, p.longitude, at['latitude'], at['longitude']);
+      if (d < 150) {
+        final text = _steps[_step]['navigationInstruction']?['instructions'];
+        if (text != null) {
+          _turn = text;
+          _tts.speak(text);
+        }
+        _step++;
+      }
+    }
+    // Đi lệch đường thì tìm lại, tối đa 30 giây một lần.
+    if (_route.length < 2 ||
+        DateTime.now().difference(_lastRoute).inSeconds < 30) {
+      return;
+    }
+    Map point(LatLng l) => {'lat': l.latitude, 'lon': l.longitude};
+    for (var i = 0; i + 1 < _route.length; i++) {
+      if (_toSegment(p, point(_route[i]), point(_route[i + 1])) < 70) return;
+    }
+    _navigate(p);
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_key.isEmpty) {
+      return const Center(child: Text('Chưa có Google Maps API key'));
+    }
     final over = _limit != null && _speed > _limit!;
-    return ListView(
-      padding: const EdgeInsets.all(24),
+    return Stack(
       children: [
-        SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment(value: true, label: Text('Xe máy')),
-            ButtonSegment(value: false, label: Text('Ô tô')),
-          ],
-          selected: {_moto},
-          onSelectionChanged: (v) => setState(() => _moto = v.first),
+        GoogleMap(
+          initialCameraPosition:
+              const CameraPosition(target: LatLng(10.98, 106.65), zoom: 11),
+          onMapCreated: (c) => _map = c,
+          myLocationEnabled: _sub != null,
+          padding: const EdgeInsets.only(top: 170, bottom: 60),
+          polylines: {
+            Polyline(
+              polylineId: const PolylineId('route'),
+              points: _route,
+              color: Colors.blue,
+              width: 6,
+            ),
+          },
         ),
-        const SizedBox(height: 24),
-        Text(
-          '$_speed km/h',
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 56,
-            fontWeight: FontWeight.bold,
-            color: over ? Colors.red : null,
+        Positioned(
+          left: 8,
+          right: 8,
+          top: 8,
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _dest,
+                    textInputAction: TextInputAction.search,
+                    decoration: InputDecoration(
+                      hintText: 'Nhập điểm đến',
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.search),
+                        onPressed: _navigate,
+                      ),
+                    ),
+                    onSubmitted: (_) => _navigate(),
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: true, label: Text('Xe máy')),
+                      ButtonSegment(value: false, label: Text('Ô tô')),
+                    ],
+                    selected: {_moto},
+                    onSelectionChanged: (v) =>
+                        setState(() => _moto = v.first),
+                  ),
+                  Text(_turn.isEmpty ? _status : _turn),
+                ],
+              ),
+            ),
           ),
         ),
-        Text('Giới hạn: ${_limit ?? '--'}', textAlign: TextAlign.center),
-        Text(_status, textAlign: TextAlign.center),
-        const SizedBox(height: 24),
-        TextField(
-          controller: _dest,
-          decoration: const InputDecoration(labelText: 'Điểm đến'),
-          onSubmitted: (_) => _navigate(),
+        Positioned(
+          left: _bubble.dx,
+          top: _bubble.dy,
+          child: GestureDetector(
+            onPanUpdate: (d) => setState(() {
+              final size = MediaQuery.sizeOf(context);
+              _bubble = Offset(
+                (_bubble.dx + d.delta.dx).clamp(0.0, size.width - 92),
+                (_bubble.dy + d.delta.dy).clamp(0.0, size.height - 300),
+              );
+            }),
+            child: Container(
+              width: 92,
+              height: 92,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: over ? Colors.red : Colors.white,
+                border: Border.all(color: Colors.red, width: 6),
+              ),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    '${_limit ?? '--'}',
+                    style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                      color: over ? Colors.white : Colors.black,
+                    ),
+                  ),
+                  Text(
+                    '$_speed km/h',
+                    style: TextStyle(
+                        color: over ? Colors.white : Colors.black87),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
-        const SizedBox(height: 12),
-        FilledButton(
-          onPressed: _navigate,
-          child: const Text('Chỉ đường bằng Google Maps'),
-        ),
-        OutlinedButton(
-          onPressed: _toggle,
-          child: Text(_sub == null ? 'Bật cảnh báo' : 'Tắt cảnh báo'),
-        ),
-        const SizedBox(height: 12),
-        const Text(
-          'Dữ liệu © OpenStreetMap, có thể thiếu hoặc sai. '
-          'Luôn làm theo biển báo thực tế.',
-          textAlign: TextAlign.center,
+        Positioned(
+          left: 16,
+          bottom: 16,
+          child: FilledButton(
+            onPressed: _toggle,
+            child: Text(_sub == null ? 'Bật cảnh báo' : 'Tắt cảnh báo'),
+          ),
         ),
       ],
     );
