@@ -39,6 +39,7 @@ dependencies:
   flutter_tts: ^4.2.0
   flutter_map: ^8.2.0
   latlong2: ^0.9.1
+  shared_preferences: ^2.3.0
   http: ^1.2.0
 
 dev_dependencies:

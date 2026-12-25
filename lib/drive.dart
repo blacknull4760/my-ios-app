@@ -10,6 +10,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _activity = MethodChannel('speed_activity');
 const _agent = {'User-Agent': 'MyPersonalApp/1.0'};
@@ -45,6 +46,7 @@ class _DrivePageState extends State<DrivePage> {
   double _closest = double.infinity;
   Map? _target;
   List _suggestions = [];
+  List _saved = [];
   Timer? _debounce;
   String _turn = '';
   DateTime _lastRoute = DateTime(2000);
@@ -56,6 +58,8 @@ class _DrivePageState extends State<DrivePage> {
   void initState() {
     super.initState();
     _loadCameras();
+    _restore();
+    _locate();
   }
 
   static const _official =
@@ -335,10 +339,90 @@ class _DrivePageState extends State<DrivePage> {
     ];
   }
 
+  // Địa điểm đã lưu (gắn sao) và 8 nơi tìm gần đây.
+  Future<void> _restore() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _saved = jsonDecode(prefs.getString('places') ?? '[]') as List;
+      _moto = prefs.getBool('moto') ?? true;
+    });
+  }
+
+  Future<void> _persist() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('places', jsonEncode(_saved));
+    await prefs.setBool('moto', _moto);
+  }
+
+  void _remember(Map place, {bool? star}) {
+    final old = _saved.where((e) => e['name'] == place['name']).toList();
+    final fav = star ?? (old.isNotEmpty && old.first['fav'] == true);
+    final all = [
+      {...place, 'fav': fav},
+      ..._saved.where((e) => e['name'] != place['name']),
+    ];
+    setState(() => _saved = [
+          ...all.where((e) => e['fav'] == true),
+          ...all.where((e) => e['fav'] != true).take(8),
+        ]);
+    _persist();
+  }
+
+  Future<void> _locate() async {
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      final p = await Geolocator.getCurrentPosition();
+      if (!mounted) return;
+      setState(() => _here = LatLng(p.latitude, p.longitude));
+      if (_ready) _controller.move(_here!, 16);
+    } catch (_) {
+      if (mounted) setState(() => _status = 'Chưa lấy được vị trí');
+    }
+  }
+
+  Future<void> _nearby(String label, String filter) async {
+    setState(() => _turn = 'Đang tìm $label...');
+    try {
+      final p = await Geolocator.getCurrentPosition();
+      final r = await http.post(
+        Uri.parse('https://overpass-api.de/api/interpreter'),
+        headers: _agent,
+        body: {
+          'data': '[out:json][timeout:15];'
+              'nwr(around:5000,${p.latitude},${p.longitude})[$filter];'
+              'out center 40;'
+        },
+      ).timeout(const Duration(seconds: 20));
+      if (r.statusCode != 200) throw Exception('Lỗi ${r.statusCode}');
+      final found = [
+        for (final e in jsonDecode(utf8.decode(r.bodyBytes))['elements'])
+          {
+            'name': e['tags']['name'] ?? label,
+            'lat': e['lat'] ?? e['center']['lat'],
+            'lon': e['lon'] ?? e['center']['lon'],
+          }
+      ];
+      double far(Map e) => Geolocator.distanceBetween(
+          p.latitude, p.longitude, e['lat'], e['lon']);
+      found.sort((a, b) => far(a).compareTo(far(b)));
+      if (!mounted) return;
+      setState(() {
+        _suggestions = found.take(10).toList();
+        _turn = found.isEmpty ? 'Không có $label trong 5 km' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _turn = 'Không tìm được: $e');
+    }
+  }
+
   void _search(String text) {
     _debounce?.cancel();
     if (text.trim().length < 3) {
-      setState(() => _suggestions = []);
+      setState(() => _suggestions = text.isEmpty ? _saved : []);
       return;
     }
     _debounce = Timer(const Duration(milliseconds: 800), () async {
@@ -356,6 +440,7 @@ class _DrivePageState extends State<DrivePage> {
   void _select(Map place) {
     _debounce?.cancel();
     _dest.text = place['name'];
+    _remember(place);
     setState(() => _suggestions = []);
     _navigate(null, place);
   }
@@ -551,6 +636,12 @@ class _DrivePageState extends State<DrivePage> {
     exit(0);
   }
 
+  void _zoom(double step) {
+    if (!_ready) return;
+    _controller.move(
+        _controller.camera.center, _controller.camera.zoom + step);
+  }
+
   void _openTools() {
     showModalBottomSheet<void>(
       context: context,
@@ -660,7 +751,19 @@ class _DrivePageState extends State<DrivePage> {
           options: MapOptions(
             initialCenter: const LatLng(10.98, 106.65),
             initialZoom: 12,
-            onMapReady: () => _ready = true,
+            onMapReady: () {
+              _ready = true;
+              if (_here != null) _controller.move(_here!, 16);
+            },
+            onLongPress: (_, point) => setState(() => _suggestions = [
+                  {
+                    'name': 'Điểm đã chọn '
+                        '(${point.latitude.toStringAsFixed(5)}, '
+                        '${point.longitude.toStringAsFixed(5)})',
+                    'lat': point.latitude,
+                    'lon': point.longitude,
+                  }
+                ]),
             onPositionChanged: (camera, byHand) {
               if (byHand) _followMe = false;
             },
@@ -725,8 +828,10 @@ class _DrivePageState extends State<DrivePage> {
                 color: over ? Colors.red : Colors.white,
                 border: Border.all(color: Colors.red, width: 6),
               ),
+              padding: const EdgeInsets.all(8),
               child: FittedBox(
                 child: Column(
+                mainAxisSize: MainAxisSize.min,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(
@@ -761,6 +866,11 @@ class _DrivePageState extends State<DrivePage> {
                     controller: _dest,
                     textInputAction: TextInputAction.search,
                     onChanged: _search,
+                    onTap: () {
+                      if (_dest.text.isEmpty) {
+                        setState(() => _suggestions = _saved);
+                      }
+                    },
                     decoration: InputDecoration(
                       hintText: 'Nhập điểm đến',
                       suffixIcon: IconButton(
@@ -782,20 +892,64 @@ class _DrivePageState extends State<DrivePage> {
                               dense: true,
                               leading: const Icon(Icons.place_outlined),
                               title: Text(place['name']),
+                              subtitle: _here == null
+                                  ? null
+                                  : Text(_meters(Geolocator.distanceBetween(
+                                          _here!.latitude,
+                                          _here!.longitude,
+                                          place['lat'],
+                                          place['lon'])
+                                      .round())),
+                              trailing: IconButton(
+                                icon: Icon(_saved.any((e) =>
+                                        e['name'] == place['name'] &&
+                                        e['fav'] == true)
+                                    ? Icons.star
+                                    : Icons.star_border),
+                                onPressed: () => _remember(place as Map,
+                                    star: !_saved.any((e) =>
+                                        e['name'] == place['name'] &&
+                                        e['fav'] == true)),
+                              ),
                               onTap: () => _select(place),
                             ),
                         ],
                       ),
                     ),
-                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 48,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        for (final c in const [
+                          ('Cây xăng', 'amenity=fuel'),
+                          ('Sửa xe', 'shop=motorcycle_repair'),
+                          ('ATM', 'amenity=atm'),
+                          ('Quán ăn', 'amenity=restaurant'),
+                          ('Cà phê', 'amenity=cafe'),
+                          ('Bệnh viện', 'amenity=hospital'),
+                          ('Bãi xe', 'amenity=parking'),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ActionChip(
+                              label: Text(c.$1),
+                              onPressed: () => _nearby(c.$1, c.$2),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                   SegmentedButton<bool>(
                     segments: const [
                       ButtonSegment(value: true, label: Text('Xe máy')),
                       ButtonSegment(value: false, label: Text('Ô tô')),
                     ],
                     selected: {_moto},
-                    onSelectionChanged: (v) =>
-                        setState(() => _moto = v.first),
+                    onSelectionChanged: (v) {
+                      setState(() => _moto = v.first);
+                      _persist();
+                    },
                   ),
                   Text(_turn.isEmpty ? _status : _turn),
                 ],
@@ -835,6 +989,8 @@ class _DrivePageState extends State<DrivePage> {
                   () => setState(() => _mute = !_mute)
                 ),
                 (Icons.tune, _openTools),
+                (Icons.add, () => _zoom(1)),
+                (Icons.remove, () => _zoom(-1)),
               ])
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
