@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
@@ -21,6 +22,8 @@ class _DrivePageState extends State<DrivePage> {
   final _tts = FlutterTts();
   StreamSubscription<Position>? _sub;
   List _elements = [];
+  List _myCameras = [];
+  int? _cameraAt;
   Position? _fetchedAt;
   DateTime _lastTry = DateTime(2000), _lastOver = DateTime(2000);
   final _warned = <int>{};
@@ -36,6 +39,34 @@ class _DrivePageState extends State<DrivePage> {
   Offset _bubble = const Offset(16, 190);
   int? _limit;
   String _status = 'Chưa bật cảnh báo';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCameras();
+  }
+
+  Future<void> _loadCameras() async {
+    try {
+      final list =
+          jsonDecode(await rootBundle.loadString('assets/cameras.json')) as List;
+      final cameras = [
+        for (var i = 0; i < list.length; i++)
+          {
+            'id': -i - 1,
+            'lat': (list[i]['lat'] as num).toDouble(),
+            'lon': (list[i]['lon'] as num).toDouble(),
+            'heading': list[i]['heading'],
+          }
+      ];
+      if (mounted) setState(() => _myCameras = cameras);
+    } catch (e) {
+      if (mounted) setState(() => _status = 'File cameras.json bị lỗi');
+    }
+  }
+
+  Iterable get _cameras =>
+      _elements.where((e) => e['type'] == 'node').followedBy(_myCameras);
 
   @override
   void dispose() {
@@ -175,7 +206,8 @@ class _DrivePageState extends State<DrivePage> {
       _tts.speak('Bạn đang quá tốc độ');
     }
 
-    for (final c in _elements.where((e) => e['type'] == 'node')) {
+    int? nearest;
+    for (final c in _cameras) {
       final d = Geolocator.distanceBetween(
           p.latitude, p.longitude, c['lat'], c['lon']);
       final ahead = _angle(
@@ -183,6 +215,12 @@ class _DrivePageState extends State<DrivePage> {
                   p.latitude, p.longitude, c['lat'], c['lon']),
               p.heading) <
           45;
+      // Camera chỉ bắt một chiều: bỏ qua nếu đang đi chiều khác.
+      final h = c['heading'];
+      if (h != null && _angle((h as num).toDouble(), p.heading) > 45) continue;
+      if (d < 400 && ahead && (nearest == null || d < nearest)) {
+        nearest = d.round();
+      }
       if (d < 400 && ahead && p.speed > 3 && _warned.add(c['id'])) {
         _tts.speak('Phía trước có camera tốc độ');
       }
@@ -198,6 +236,7 @@ class _DrivePageState extends State<DrivePage> {
 
     setState(() {
       _speed = speed;
+      _cameraAt = nearest;
       _limit = limit;
       _status = limit == null ? 'Không có dữ liệu giới hạn' : 'Đang theo dõi';
     });
@@ -318,6 +357,14 @@ class _DrivePageState extends State<DrivePage> {
           onMapCreated: (c) => _map = c,
           myLocationEnabled: _sub != null,
           padding: const EdgeInsets.only(top: 170, bottom: 60),
+          markers: {
+            for (final c in _cameras)
+              Marker(
+                markerId: MarkerId('${c['id']}'),
+                position: LatLng(c['lat'], c['lon']),
+                infoWindow: const InfoWindow(title: 'Camera tốc độ'),
+              ),
+          },
           polylines: {
             Polyline(
               polylineId: const PolylineId('route'),
@@ -395,7 +442,7 @@ class _DrivePageState extends State<DrivePage> {
                     ),
                   ),
                   Text(
-                    '$_speed km/h',
+                    _cameraAt == null ? '$_speed km/h' : '📷 $_cameraAt m',
                     style: TextStyle(
                         color: over ? Colors.white : Colors.black87),
                   ),
