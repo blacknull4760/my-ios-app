@@ -34,8 +34,11 @@ class _DrivePageState extends State<DrivePage> {
   GoogleMapController? _map;
   List<LatLng> _route = [];
   List _steps = [];
-  int _step = 0;
-  String? _target;
+  int _step = 0, _spoken = -1, _toTurn = 0, _left = 0, _total = 1, _seconds = 0;
+  double _closest = double.infinity;
+  Map? _target;
+  List _suggestions = [];
+  Timer? _debounce;
   String _turn = '';
   DateTime _lastRoute = DateTime(2000);
   Offset _bubble = const Offset(16, 190);
@@ -72,6 +75,7 @@ class _DrivePageState extends State<DrivePage> {
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _sub?.cancel();
     _dest.dispose();
     super.dispose();
@@ -258,9 +262,69 @@ class _DrivePageState extends State<DrivePage> {
     }
   }
 
-  Future<void> _navigate([Position? from]) async {
-    final target = from == null ? _dest.text.trim() : _target;
-    if (target == null || target.isEmpty) return;
+  void _search(String text) {
+    _debounce?.cancel();
+    if (text.trim().length < 3) {
+      setState(() => _suggestions = []);
+      return;
+    }
+    // Đợi ngừng gõ rồi mới hỏi Google để tiết kiệm lượt.
+    _debounce = Timer(const Duration(milliseconds: 600), () async {
+      try {
+        final p = await Geolocator.getLastKnownPosition();
+        final r = await http
+            .post(
+              Uri.parse(
+                  'https://places.googleapis.com/v1/places:autocomplete'),
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': _key,
+              },
+              body: jsonEncode({
+                'input': text,
+                'languageCode': 'vi',
+                'includedRegionCodes': ['vn'],
+                if (p != null)
+                  'locationBias': {
+                    'circle': {
+                      'center': {
+                        'latitude': p.latitude,
+                        'longitude': p.longitude
+                      },
+                      'radius': 50000.0,
+                    }
+                  },
+              }),
+            )
+            .timeout(const Duration(seconds: 10));
+        final data = jsonDecode(utf8.decode(r.bodyBytes));
+        if (r.statusCode != 200) {
+          throw Exception(data['error']?['message'] ?? r.statusCode);
+        }
+        if (!mounted || text != _dest.text) return;
+        setState(() => _suggestions = [
+              for (final item in data['suggestions'] ?? [])
+                if (item['placePrediction'] != null) item['placePrediction']
+            ]);
+      } catch (e) {
+        if (mounted) setState(() => _turn = 'Lỗi tìm địa chỉ: $e');
+      }
+    });
+  }
+
+  void _select(Map place) {
+    _debounce?.cancel();
+    _dest.text = place['text']['text'];
+    setState(() => _suggestions = []);
+    _navigate(null, {'placeId': place['placeId']});
+  }
+
+  Future<void> _navigate([Position? from, Map? chosen]) async {
+    final typed = _dest.text.trim();
+    final target = from != null
+        ? _target
+        : chosen ?? (typed.isEmpty ? null : {'address': typed});
+    if (target == null) return;
     FocusManager.instance.primaryFocus?.unfocus();
     _lastRoute = DateTime.now();
     try {
@@ -276,7 +340,9 @@ class _DrivePageState extends State<DrivePage> {
               'X-Goog-Api-Key': _key,
               'X-Goog-FieldMask': 'routes.polyline.encodedPolyline,'
                   'routes.legs.steps.navigationInstruction,'
-                  'routes.legs.steps.startLocation',
+                  'routes.legs.steps.startLocation,'
+                  'routes.legs.steps.distanceMeters,'
+                  'routes.distanceMeters,routes.duration',
             },
             body: jsonEncode({
               'origin': {
@@ -287,7 +353,7 @@ class _DrivePageState extends State<DrivePage> {
                   }
                 }
               },
-              'destination': {'address': target},
+              'destination': target,
               'travelMode': _moto ? 'TWO_WHEELER' : 'DRIVE',
               'languageCode': 'vi',
               'regionCode': 'vn',
@@ -303,9 +369,17 @@ class _DrivePageState extends State<DrivePage> {
         _target = target;
         _route = _decode(route['polyline']['encodedPolyline']);
         _steps = route['legs'][0]['steps'];
-        _step = 0;
+        _step = _steps.length > 1 ? 1 : 0;
+        _spoken = -1;
+        _closest = double.infinity;
+        _total = route['distanceMeters'] ?? 1;
+        _left = _total;
+        _toTurn = _steps.first['distanceMeters'] ?? 0;
+        _seconds = int.parse('${route['duration']}'.replaceAll('s', ''));
         _turn = '';
       });
+      final first = _steps.first['navigationInstruction']?['instructions'];
+      if (first != null) _tts.speak(first);
     } catch (e) {
       if (mounted) setState(() => _turn = 'Không tìm được đường: $e');
     }
@@ -333,19 +407,37 @@ class _DrivePageState extends State<DrivePage> {
   }
 
   void _follow(Position p) {
-    // Đọc hướng dẫn khi còn cách ngã rẽ dưới 150 m.
+    if (_route.isEmpty) return;
+    final end = _route.last;
+    final toEnd = Geolocator.distanceBetween(
+        p.latitude, p.longitude, end.latitude, end.longitude);
+    if (toEnd < 40) {
+      _tts.speak('Bạn đã đến nơi');
+      _stopRoute();
+      return;
+    }
     if (_step < _steps.length) {
       final at = _steps[_step]['startLocation']['latLng'];
       final d = Geolocator.distanceBetween(
           p.latitude, p.longitude, at['latitude'], at['longitude']);
-      if (d < 150) {
-        final text = _steps[_step]['navigationInstruction']?['instructions'];
-        if (text != null) {
-          _turn = text;
-          _tts.speak(text);
-        }
-        _step++;
+      _closest = min(_closest, d);
+      _toTurn = d.round();
+      final text = _steps[_step]['navigationInstruction']?['instructions'];
+      if (d < 150 && _spoken != _step && text != null) {
+        _spoken = _step;
+        _tts.speak(text);
       }
+      // Đã qua ngã rẽ: chuyển sang chỉ dẫn kế tiếp.
+      if (d < 30 || (_closest < 80 && d > _closest + 40)) {
+        _step++;
+        _closest = double.infinity;
+      }
+    } else {
+      _toTurn = toEnd.round();
+    }
+    _left = _toTurn;
+    for (var i = _step; i < _steps.length; i++) {
+      _left += (_steps[i]['distanceMeters'] ?? 0) as int;
     }
     // Đi lệch đường thì tìm lại, tối đa 30 giây một lần.
     if (_route.length < 2 ||
@@ -358,6 +450,48 @@ class _DrivePageState extends State<DrivePage> {
     }
     _navigate(p);
   }
+
+  void _stopRoute() {
+    setState(() {
+      _route = [];
+      _steps = [];
+      _target = null;
+      _turn = '';
+      _dest.clear();
+    });
+  }
+
+  String _meters(int m) =>
+      m >= 1000 ? '${(m / 1000).toStringAsFixed(1)} km' : '$m m';
+
+  IconData get _arrow {
+    final m = _step < _steps.length
+        ? '${_steps[_step]['navigationInstruction']?['maneuver']}'
+        : 'ARRIVE';
+    if (m == 'ARRIVE') return Icons.flag;
+    if (m.startsWith('UTURN')) return Icons.u_turn_left;
+    if (m.startsWith('ROUNDABOUT')) return Icons.roundabout_right;
+    if (m.endsWith('LEFT')) return Icons.turn_left;
+    if (m.endsWith('RIGHT')) return Icons.turn_right;
+    return Icons.straight;
+  }
+
+  Widget _banner() => Card(
+        color: Colors.green.shade800,
+        child: ListTile(
+          textColor: Colors.white,
+          iconColor: Colors.white,
+          leading: Icon(_arrow, size: 44),
+          title: Text(
+            _meters(_toTurn),
+            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+          ),
+          subtitle: Text(_step < _steps.length
+              ? _steps[_step]['navigationInstruction']?['instructions'] ??
+                  'Đi tiếp'
+              : 'Đến điểm đến'),
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -389,43 +523,6 @@ class _DrivePageState extends State<DrivePage> {
               width: 6,
             ),
           },
-        ),
-        Positioned(
-          left: 8,
-          right: 8,
-          top: 8,
-          child: Card(
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: Column(
-                children: [
-                  TextField(
-                    controller: _dest,
-                    textInputAction: TextInputAction.search,
-                    decoration: InputDecoration(
-                      hintText: 'Nhập điểm đến',
-                      suffixIcon: IconButton(
-                        icon: const Icon(Icons.search),
-                        onPressed: _navigate,
-                      ),
-                    ),
-                    onSubmitted: (_) => _navigate(),
-                  ),
-                  const SizedBox(height: 8),
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: true, label: Text('Xe máy')),
-                      ButtonSegment(value: false, label: Text('Ô tô')),
-                    ],
-                    selected: {_moto},
-                    onSelectionChanged: (v) =>
-                        setState(() => _moto = v.first),
-                  ),
-                  Text(_turn.isEmpty ? _status : _turn),
-                ],
-              ),
-            ),
-          ),
         ),
         Positioned(
           left: _bubble.dx,
@@ -467,6 +564,75 @@ class _DrivePageState extends State<DrivePage> {
             ),
           ),
         ),
+        Positioned(
+          left: 8,
+          right: 8,
+          top: 8,
+          child: _route.isNotEmpty ? _banner() : Card(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _dest,
+                    textInputAction: TextInputAction.search,
+                    onChanged: _search,
+                    decoration: InputDecoration(
+                      hintText: 'Nhập điểm đến',
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.search),
+                        onPressed: _navigate,
+                      ),
+                    ),
+                    onSubmitted: (_) => _navigate(),
+                  ),
+                  if (_suggestions.isNotEmpty)
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: ListView(
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        children: [
+                          for (final place in _suggestions)
+                            ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.place_outlined),
+                              title: Text(place['text']['text']),
+                              onTap: () => _select(place),
+                            ),
+                        ],
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: true, label: Text('Xe máy')),
+                      ButtonSegment(value: false, label: Text('Ô tô')),
+                    ],
+                    selected: {_moto},
+                    onSelectionChanged: (v) =>
+                        setState(() => _moto = v.first),
+                  ),
+                  Text(_turn.isEmpty ? _status : _turn),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (_route.isNotEmpty)
+          Positioned(
+            left: 8,
+            right: 8,
+            bottom: 72,
+            child: Card(
+              child: ListTile(
+                title: Text(
+                    'Còn ${_meters(_left)} · ${(_seconds * _left / max(_total, 1) / 60).ceil()} phút'),
+                trailing: TextButton(
+                    onPressed: _stopRoute, child: const Text('Dừng')),
+              ),
+            ),
+          ),
         Positioned(
           left: 16,
           bottom: 16,
