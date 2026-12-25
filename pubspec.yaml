@@ -64,6 +64,7 @@ flutter:
   uses-material-design: true
   assets:
     - assets/cameras.json
+    - assets/vn_official.tsv
 
   # To add assets to your application, add an assets section, like this:
   # assets:

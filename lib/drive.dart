@@ -58,24 +58,65 @@ class _DrivePageState extends State<DrivePage> {
     _loadCameras();
   }
 
+  static const _official =
+      'https://raw.githubusercontent.com/vungoduyhd/vn-road-data/main/Tools/cameras/vn_official.tsv';
+
+  // Camera phạt nguội: dùng bản kèm theo app, rồi thay bằng bản mới trên mạng.
   Future<void> _loadCameras() async {
+    var mine = [];
     try {
-      final list =
+      mine =
           jsonDecode(await rootBundle.loadString('assets/cameras.json')) as List;
-      final cameras = [
-        for (var i = 0; i < list.length; i++)
-          {
-            'id': -i - 1,
-            'lat': (list[i]['lat'] as num).toDouble(),
-            'lon': (list[i]['lon'] as num).toDouble(),
-            'heading': list[i]['heading'],
-          }
-      ];
-      if (mounted) setState(() => _myCameras = cameras);
-    } catch (e) {
-      if (mounted) setState(() => _status = 'File cameras.json bị lỗi');
+    } catch (_) {}
+    void show(List official) {
+      if (!mounted) return;
+      final all = [...official, ...mine];
+      setState(() => _myCameras = [
+            for (var i = 0; i < all.length; i++)
+              {
+                ...all[i] as Map,
+                'id': -i - 1,
+                'lat': (all[i]['lat'] as num).toDouble(),
+                'lon': (all[i]['lon'] as num).toDouble(),
+              }
+          ]);
     }
+
+    try {
+      show(_parse(await rootBundle.loadString('assets/vn_official.tsv')));
+      final r = await http
+          .get(Uri.parse(_official), headers: _agent)
+          .timeout(const Duration(seconds: 15));
+      if (r.statusCode == 200) {
+        final fresh = _parse(utf8.decode(r.bodyBytes));
+        if (fresh.length > 100) show(fresh);
+      }
+    } catch (_) {}
   }
+
+  List _parse(String text) {
+    final rows = [];
+    for (final line in const LineSplitter().convert(text)) {
+      final f = line.split('\t');
+      if (line.startsWith('#') || f.length < 7) continue;
+      final lat = double.tryParse(f[1]), lon = double.tryParse(f[2]);
+      if (lat == null || lon == null) continue;
+      rows.add({
+        'kind': f[0],
+        'lat': lat,
+        'lon': lon,
+        'heading': double.tryParse(f[3]),
+        'name': f[6],
+      });
+    }
+    return rows;
+  }
+
+  String _label(String? kind) => switch (kind) {
+        'redLightCamera' => 'camera đèn đỏ',
+        'trafficCamera' => 'camera phạt nguội',
+        _ => 'camera tốc độ',
+      };
 
   Iterable get _cameras =>
       _elements.where((e) => e['type'] == 'node').followedBy(_myCameras);
@@ -238,7 +279,7 @@ class _DrivePageState extends State<DrivePage> {
         nearest = d.round();
       }
       if (d < 400 && ahead && p.speed > 3 && _warned.add(c['id'])) {
-        _say('Phía trước có camera tốc độ');
+        _say('Phía trước có ${_label(c['kind'])}');
       }
     }
 
@@ -637,7 +678,12 @@ class _DrivePageState extends State<DrivePage> {
               for (final c in _cameras)
                 Marker(
                   point: LatLng(c['lat'], c['lon']),
-                  child: const Icon(Icons.photo_camera, color: Colors.red),
+                  child: Tooltip(
+                    message: '${c['name'] ?? _label(c['kind'])}',
+                    triggerMode: TooltipTriggerMode.tap,
+                    child:
+                        const Icon(Icons.photo_camera, color: Colors.red),
+                  ),
                 ),
               if (_route.isNotEmpty)
                 Marker(
