@@ -487,7 +487,7 @@ class _DrivePageState extends State<DrivePage> {
             style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
           ),
           subtitle: Text(_step < _steps.length
-              ? _steps[_step]['navigationInstruction']?['instructions'] ??
+              ? (_steps[_step]['navigationInstruction']?['instructions']) ??
                   'Đi tiếp'
               : 'Đến điểm đến'),
         ),
