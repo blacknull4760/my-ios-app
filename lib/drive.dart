@@ -9,6 +9,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 
+const _activity = MethodChannel('speed_activity');
 const _key = String.fromEnvironment('GOOGLE_MAPS_API_KEY');
 
 class DrivePage extends StatefulWidget {
@@ -24,6 +25,7 @@ class _DrivePageState extends State<DrivePage> {
   List _elements = [];
   List _myCameras = [];
   int? _cameraAt;
+  String _sent = '';
   Position? _fetchedAt;
   DateTime _lastTry = DateTime(2000), _lastOver = DateTime(2000);
   final _warned = <int>{};
@@ -78,6 +80,8 @@ class _DrivePageState extends State<DrivePage> {
   Future<void> _toggle() async {
     if (_sub != null) {
       await _sub!.cancel();
+      _sent = '';
+      await _activity.invokeMethod('end');
       setState(() {
         _sub = null;
         _status = 'Đã tắt cảnh báo';
@@ -114,6 +118,7 @@ class _DrivePageState extends State<DrivePage> {
         pauseLocationUpdatesAutomatically: false,
       ),
     ).listen(_onPosition);
+    await _activity.invokeMethod('update', {'speed': 0, 'limit': -1, 'camera': -1});
     setState(() => _status = 'Đang lấy vị trí...');
   }
 
@@ -240,6 +245,17 @@ class _DrivePageState extends State<DrivePage> {
       _limit = limit;
       _status = limit == null ? 'Không có dữ liệu giới hạn' : 'Đang theo dõi';
     });
+
+    // Chỉ gửi ra màn hình xe khi số liệu thay đổi.
+    final data = {
+      'speed': speed,
+      'limit': limit ?? -1,
+      'camera': nearest == null ? -1 : (nearest / 10).round() * 10,
+    };
+    if ('$data' != _sent) {
+      _sent = '$data';
+      _activity.invokeMethod('update', data);
+    }
   }
 
   Future<void> _navigate([Position? from]) async {

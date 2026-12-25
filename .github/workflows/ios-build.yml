@@ -28,6 +28,7 @@ jobs:
         run: |
           test -n "$MAPS_KEY" || { echo "Thieu secret GOOGLE_MAPS_API_KEY"; exit 1; }
           /usr/libexec/PlistBuddy -c "Add :GMSApiKey string $MAPS_KEY" ios/Runner/Info.plist
+          ruby ios/add_widget.rb
           flutter build ios --release --no-codesign --dart-define=GOOGLE_MAPS_API_KEY="$MAPS_KEY"
 
       - name: Package IPA
@@ -36,6 +37,7 @@ jobs:
           APP=build/ios/iphoneos/Runner.app
           test -f "$APP/Info.plist"
           test -f "$APP/Runner"
+          test -d "$APP/PlugIns/SpeedWidget.appex"
           rm -rf Payload MyPersonalApp-unsigned.ipa
           mkdir Payload
           ditto "$APP" Payload/Runner.app
