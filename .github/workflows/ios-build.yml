@@ -23,9 +23,12 @@ jobs:
         run: flutter pub get
 
       - name: Build iOS
+        env:
+          VIETMAP_KEY: ${{ secrets.VIETMAP_API_KEY }}
         run: |
+          test -n "$VIETMAP_KEY" || { echo "Thieu secret VIETMAP_API_KEY"; exit 1; }
           ruby ios/add_widget.rb
-          flutter build ios --config-only --release --no-codesign
+          flutter build ios --config-only --release --no-codesign --dart-define=VIETMAP_API_KEY="$VIETMAP_KEY"
           set -o pipefail
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
             -configuration Release -sdk iphoneos \
@@ -34,8 +37,7 @@ jobs:
             build > xcodebuild.log 2>&1 || {
               echo "===== CAC DONG LOI ====="
               grep -E "error:|BUILD FAILED|requires a" xcodebuild.log | head -40
-              echo "===== CUOI LOG ====="
-              tail -40 xcodebuild.log
+              tail -40 xcodebuild.log | grep -v -E "DART_DEFINES|VIETMAP"
               exit 1
             }
 

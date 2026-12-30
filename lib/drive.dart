@@ -13,6 +13,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _activity = MethodChannel('speed_activity');
+const _vietmap = String.fromEnvironment('VIETMAP_API_KEY');
 const _agent = {'User-Agent': 'MyPersonalApp/1.0'};
 
 class DrivePage extends StatefulWidget {
@@ -49,7 +50,7 @@ class _DrivePageState extends State<DrivePage> {
   List _saved = [];
   final _start = TextEditingController();
   Map? _from; // null = vị trí hiện tại
-  bool _editingFrom = false, _noToll = false, _noFerry = false;
+  bool _editingFrom = false, _noFerry = false;
   List<Map> _options = [];
   int _picked = 0;
   Timer? _debounce;
@@ -316,113 +317,36 @@ class _DrivePageState extends State<DrivePage> {
     }
   }
 
+  Future<dynamic> _get(String path, Map<String, dynamic> query) async {
+    final uri = Uri.https(
+        'maps.vietmap.vn', '/api/$path', {'apikey': _vietmap, ...query});
+    final r = await http.get(uri).timeout(const Duration(seconds: 15));
+    // Không đưa địa chỉ gọi (có key) vào thông báo lỗi.
+    if (r.statusCode != 200) {
+      throw Exception('Vietmap trả về lỗi ${r.statusCode}');
+    }
+    return jsonDecode(utf8.decode(r.bodyBytes));
+  }
+
   Future<List> _places(String text) async {
     final p = await Geolocator.getLastKnownPosition();
-    final uri = Uri.https('photon.komoot.io', '/api/', {
-      'q': text,
-      'limit': '6',
-      'bbox': '102.1,8.1,109.6,23.4',
-      if (p != null) 'lat': '${p.latitude}',
-      if (p != null) 'lon': '${p.longitude}',
+    final data = await _get('autocomplete/v4', {
+      'text': text,
+      if (p != null) 'focus': '${p.latitude},${p.longitude}',
     });
-    final r = await http
-        .get(uri, headers: _agent)
-        .timeout(const Duration(seconds: 10));
-    if (r.statusCode != 200) throw Exception('Lỗi ${r.statusCode}');
-    final data = jsonDecode(utf8.decode(r.bodyBytes));
+    if (data is! List) throw Exception('Vietmap: ${data['message'] ?? data}');
     return [
-      for (final f in data['features'])
-        {
-          'name': <String>{
-            for (final k in [
-              'name', 'housenumber', 'street', 'district', 'city', 'state'
-            ])
-              if (f['properties'][k] != null) '${f['properties'][k]}'
-          }.join(', '),
-          'lat': f['geometry']['coordinates'][1],
-          'lon': f['geometry']['coordinates'][0],
-        }
+      for (final item in data)
+        {'name': item['display'], 'ref': item['ref_id']}
     ];
   }
 
-  // Địa điểm đã lưu (gắn sao) và 8 nơi tìm gần đây.
-  Future<void> _restore() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
-    setState(() {
-      _saved = jsonDecode(prefs.getString('places') ?? '[]') as List;
-      _moto = prefs.getBool('moto') ?? true;
-    });
-  }
-
-  Future<void> _persist() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('places', jsonEncode(_saved));
-    await prefs.setBool('moto', _moto);
-  }
-
-  void _remember(Map place, {bool? star}) {
-    final old = _saved.where((e) => e['name'] == place['name']).toList();
-    final fav = star ?? (old.isNotEmpty && old.first['fav'] == true);
-    final all = [
-      {...place, 'fav': fav},
-      ..._saved.where((e) => e['name'] != place['name']),
-    ];
-    setState(() => _saved = [
-          ...all.where((e) => e['fav'] == true),
-          ...all.where((e) => e['fav'] != true).take(8),
-        ]);
-    _persist();
-  }
-
-  Future<void> _locate() async {
-    try {
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-      final p = await Geolocator.getCurrentPosition();
-      if (!mounted) return;
-      setState(() => _here = LatLng(p.latitude, p.longitude));
-      if (_ready) _controller.move(_here!, 16);
-    } catch (_) {
-      if (mounted) setState(() => _status = 'Chưa lấy được vị trí');
-    }
-  }
-
-  Future<void> _nearby(String label, String filter) async {
-    setState(() => _turn = 'Đang tìm $label...');
-    try {
-      final p = await Geolocator.getCurrentPosition();
-      final r = await http.post(
-        Uri.parse('https://overpass-api.de/api/interpreter'),
-        headers: _agent,
-        body: {
-          'data': '[out:json][timeout:15];'
-              'nwr(around:5000,${p.latitude},${p.longitude})[$filter];'
-              'out center 40;'
-        },
-      ).timeout(const Duration(seconds: 20));
-      if (r.statusCode != 200) throw Exception('Lỗi ${r.statusCode}');
-      final found = [
-        for (final e in jsonDecode(utf8.decode(r.bodyBytes))['elements'])
-          {
-            'name': e['tags']['name'] ?? label,
-            'lat': e['lat'] ?? e['center']['lat'],
-            'lon': e['lon'] ?? e['center']['lon'],
-          }
-      ];
-      double far(Map e) => Geolocator.distanceBetween(
-          p.latitude, p.longitude, e['lat'], e['lon']);
-      found.sort((a, b) => far(a).compareTo(far(b)));
-      if (!mounted) return;
-      setState(() {
-        _suggestions = found.take(10).toList();
-        _turn = found.isEmpty ? 'Không có $label trong 5 km' : '';
-      });
-    } catch (e) {
-      if (mounted) setState(() => _turn = 'Không tìm được: $e');
-    }
+  // Gợi ý chỉ có mã địa điểm: hỏi thêm toạ độ khi người dùng chọn.
+  Future<Map> _resolve(Map place) async {
+    if (place['lat'] != null) return place;
+    final data = await _get('place/v4', {'refid': place['ref']});
+    if (data['lat'] == null) throw Exception('Không lấy được toạ độ');
+    return {...place, 'lat': data['lat'], 'lon': data['lng']};
   }
 
   void _search(String text) {
@@ -443,29 +367,33 @@ class _DrivePageState extends State<DrivePage> {
     });
   }
 
-  void _select(Map place) {
+  Future<void> _select(Map chosen) async {
     _debounce?.cancel();
-    if (_editingFrom) {
-      _start.text = place['name'];
-      _remember(place);
-      setState(() {
-        _from = place;
-        _editingFrom = false;
-        _suggestions = [];
-      });
-      if (_dest.text.isNotEmpty) _navigate();
-      return;
-    }
-    _dest.text = place['name'];
-    _remember(place);
+    final editingFrom = _editingFrom;
+    (editingFrom ? _start : _dest).text = chosen['name'];
     setState(() => _suggestions = []);
-    _navigate(null, place);
+    try {
+      final place = await _resolve(chosen);
+      if (!mounted) return;
+      _remember(place);
+      if (editingFrom) {
+        setState(() {
+          _from = place;
+          _editingFrom = false;
+        });
+        if (_dest.text.isNotEmpty) await _navigate();
+      } else {
+        await _navigate(null, place);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _turn = 'Lỗi địa điểm: $e');
+    }
   }
 
   Future<Map> _find(String text) async {
     final found = await _places(text);
     if (found.isEmpty) throw Exception('Không tìm thấy: $text');
-    return found.first as Map;
+    return _resolve(found.first as Map);
   }
 
   // from != null: tự tìm lại đường khi đi lệch.
@@ -487,32 +415,21 @@ class _DrivePageState extends State<DrivePage> {
         final p = from ?? await Geolocator.getCurrentPosition();
         origin = {'lat': p.latitude, 'lon': p.longitude};
       }
-      final r = await http
-          .post(
-            Uri.parse('https://valhalla1.openstreetmap.de/route'),
-            headers: {..._agent, 'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'locations': [
-                {'lat': origin['lat'], 'lon': origin['lon']},
-                {'lat': target['lat'], 'lon': target['lon']},
-              ],
-              'costing': _moto ? 'motor_scooter' : 'auto',
-              'costing_options': {
-                _moto ? 'motor_scooter' : 'auto': {
-                  if (_noToll) 'use_tolls': 0,
-                  if (_noFerry) 'use_ferry': 0,
-                }
-              },
-              'alternates': 2,
-              'units': 'kilometers',
-            }),
-          )
-          .timeout(const Duration(seconds: 20));
-      final data = jsonDecode(utf8.decode(r.bodyBytes));
-      if (r.statusCode != 200) throw Exception(data['error'] ?? r.statusCode);
+      final data = await _get('route/v4', {
+        'point': [
+          '${origin['lat']},${origin['lon']}',
+          '${target['lat']},${target['lon']}',
+        ],
+        'vehicle': _moto ? 'motorcycle' : 'car',
+        'alternative': 'true',
+        'annotations': 'toll',
+        if (_noFerry) 'avoid': 'ferry',
+      });
+      if (data['code'] != 'OK') {
+        throw Exception('Vietmap: ${data['code']} ${data['messages'] ?? ''}');
+      }
       final options = <Map>[
-        for (final item in [data, ...(data['alternates'] ?? [])])
-          _toOption(item['trip'])
+        for (final path in data['paths']) _toOption(path)
       ];
       if (!mounted) return;
       setState(() {
@@ -547,17 +464,17 @@ class _DrivePageState extends State<DrivePage> {
     }
   }
 
-  Map _toOption(Map trip) {
-    final leg = trip['legs'][0];
-    final route = _decode(leg['shape']);
+  Map _toOption(Map path) {
+    final route = _decode(path['points']);
     return {
       'route': route,
       'steps': [
-        for (final m in leg['maneuvers'])
-          _toStep(m, route[m['begin_shape_index']])
+        for (final i in path['instructions'])
+          _toStep(i, route[i['interval'][0]])
       ],
-      'total': (trip['summary']['length'] * 1000).round(),
-      'seconds': (trip['summary']['time'] as num).round(),
+      'total': (path['distance'] as num).round(),
+      'seconds': ((path['time'] as num) / 1000).round(),
+      'toll': (path['toll_cost'] as num?)?.round() ?? 0,
     };
   }
 
@@ -591,41 +508,33 @@ class _DrivePageState extends State<DrivePage> {
     _say(_steps.first['navigationInstruction']['instructions']);
   }
 
-  // Đổi chỉ dẫn của Valhalla sang tiếng Việt.
-  Map _toStep(Map m, LatLng at) {
+  // Đổi mã hướng rẽ của Vietmap thành chỉ dẫn tiếng Việt.
+  Map _toStep(Map i, LatLng at) {
     const turns = {
-      9: ('Chếch phải', 'TURN_SLIGHT_RIGHT'),
-      10: ('Rẽ phải', 'TURN_RIGHT'),
-      11: ('Ngoặt phải', 'TURN_SHARP_RIGHT'),
-      12: ('Quay đầu', 'UTURN_RIGHT'),
-      13: ('Quay đầu', 'UTURN_LEFT'),
-      14: ('Ngoặt trái', 'TURN_SHARP_LEFT'),
-      15: ('Rẽ trái', 'TURN_LEFT'),
-      16: ('Chếch trái', 'TURN_SLIGHT_LEFT'),
-      18: ('Vào nhánh bên phải', 'RAMP_RIGHT'),
-      19: ('Vào nhánh bên trái', 'RAMP_LEFT'),
-      20: ('Ra ở lối bên phải', 'RAMP_RIGHT'),
-      21: ('Ra ở lối bên trái', 'RAMP_LEFT'),
-      23: ('Đi về bên phải', 'KEEP_RIGHT'),
-      24: ('Đi về bên trái', 'KEEP_LEFT'),
-      26: ('Vào vòng xoay', 'ROUNDABOUT'),
-      27: ('Ra khỏi vòng xoay', 'ROUNDABOUT'),
+      -98: ('Quay đầu', 'UTURN_LEFT'),
+      -8: ('Quay đầu', 'UTURN_LEFT'),
+      -7: ('Đi về bên trái', 'KEEP_LEFT'),
+      -3: ('Ngoặt trái', 'TURN_SHARP_LEFT'),
+      -2: ('Rẽ trái', 'TURN_LEFT'),
+      -1: ('Chếch trái', 'TURN_SLIGHT_LEFT'),
+      1: ('Chếch phải', 'TURN_SLIGHT_RIGHT'),
+      2: ('Rẽ phải', 'TURN_RIGHT'),
+      3: ('Ngoặt phải', 'TURN_SHARP_RIGHT'),
+      4: ('Đến điểm đến', 'ARRIVE'),
+      6: ('Vào vòng xoay', 'ROUNDABOUT'),
+      7: ('Đi về bên phải', 'KEEP_RIGHT'),
+      8: ('Quay đầu', 'UTURN_RIGHT'),
     };
-    final type = m['type'] as int;
-    final turn = type >= 4 && type <= 6
-        ? ('Đến điểm đến', 'ARRIVE')
-        : turns[type] ?? ('Đi thẳng', 'STRAIGHT');
-    final road = (m['street_names'] as List?)?.first;
-    final exit = type == 26 ? m['roundabout_exit_count'] : null;
+    final turn = turns[i['sign']] ?? ('Đi thẳng', 'STRAIGHT');
+    final road = '${i['street_name'] ?? ''}';
     return {
       'startLocation': {
         'latLng': {'latitude': at.latitude, 'longitude': at.longitude}
       },
-      'distanceMeters': ((m['length'] as num) * 1000).round(),
+      'distanceMeters': (i['distance'] as num).round(),
       'navigationInstruction': {
-        'instructions': '${turn.$1}'
-            '${exit == null ? '' : ', đi lối ra thứ $exit'}'
-            '${road == null ? '' : ' vào $road'}',
+        'instructions':
+            road.isEmpty || i['sign'] == 4 ? turn.$1 : '${turn.$1} vào $road',
         'maneuver': turn.$2,
       },
     };
@@ -647,7 +556,7 @@ class _DrivePageState extends State<DrivePage> {
     while (i < text.length) {
       lat += next();
       lng += next();
-      points.add(LatLng(lat / 1e6, lng / 1e6));
+      points.add(LatLng(lat / 1e5, lng / 1e5));
     }
     return points;
   }
@@ -1008,7 +917,7 @@ class _DrivePageState extends State<DrivePage> {
                               dense: true,
                               leading: const Icon(Icons.place_outlined),
                               title: Text(place['name']),
-                              subtitle: _here == null
+                              subtitle: _here == null || place['lat'] == null
                                   ? null
                                   : Text(_meters(Geolocator.distanceBetween(
                                           _here!.latitude,
@@ -1059,11 +968,6 @@ class _DrivePageState extends State<DrivePage> {
                   Wrap(
                     spacing: 8,
                     children: [
-                      FilterChip(
-                        label: const Text('Tránh trạm thu phí'),
-                        selected: _noToll,
-                        onSelected: (v) => setState(() => _noToll = v),
-                      ),
                       FilterChip(
                         label: const Text('Tránh phà'),
                         selected: _noFerry,
@@ -1158,6 +1062,9 @@ class _DrivePageState extends State<DrivePage> {
                       title: Text(
                           'Tuyến ${i + 1}: ${_meters(_options[i]['total'])} · '
                           '${(_options[i]['seconds'] / 60).ceil()} phút'),
+                      subtitle: _options[i]['toll'] > 0
+                          ? Text('Phí đường bộ: ${_options[i]['toll']} đ')
+                          : null,
                       onTap: () {
                         setState(() => _picked = i);
                         _preview();
