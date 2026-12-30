@@ -349,6 +349,86 @@ class _DrivePageState extends State<DrivePage> {
     return {...place, 'lat': data['lat'], 'lon': data['lng']};
   }
 
+  // Địa điểm đã lưu (gắn sao) và 8 nơi tìm gần đây.
+  Future<void> _restore() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _saved = jsonDecode(prefs.getString('places') ?? '[]') as List;
+      _moto = prefs.getBool('moto') ?? true;
+    });
+  }
+
+  Future<void> _persist() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('places', jsonEncode(_saved));
+    await prefs.setBool('moto', _moto);
+  }
+
+  void _remember(Map place, {bool? star}) {
+    final old = _saved.where((e) => e['name'] == place['name']).toList();
+    final fav = star ?? (old.isNotEmpty && old.first['fav'] == true);
+    final all = [
+      {...place, 'fav': fav},
+      ..._saved.where((e) => e['name'] != place['name']),
+    ];
+    setState(() => _saved = [
+          ...all.where((e) => e['fav'] == true),
+          ...all.where((e) => e['fav'] != true).take(8),
+        ]);
+    _persist();
+  }
+
+  Future<void> _locate() async {
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      final p = await Geolocator.getCurrentPosition();
+      if (!mounted) return;
+      setState(() => _here = LatLng(p.latitude, p.longitude));
+      if (_ready) _controller.move(_here!, 16);
+    } catch (_) {
+      if (mounted) setState(() => _status = 'Chưa lấy được vị trí');
+    }
+  }
+
+  Future<void> _nearby(String label, String filter) async {
+    setState(() => _turn = 'Đang tìm $label...');
+    try {
+      final p = await Geolocator.getCurrentPosition();
+      final r = await http.post(
+        Uri.parse('https://overpass-api.de/api/interpreter'),
+        headers: _agent,
+        body: {
+          'data': '[out:json][timeout:15];'
+              'nwr(around:5000,${p.latitude},${p.longitude})[$filter];'
+              'out center 40;'
+        },
+      ).timeout(const Duration(seconds: 20));
+      if (r.statusCode != 200) throw Exception('Lỗi ${r.statusCode}');
+      final found = [
+        for (final e in jsonDecode(utf8.decode(r.bodyBytes))['elements'])
+          {
+            'name': e['tags']['name'] ?? label,
+            'lat': e['lat'] ?? e['center']['lat'],
+            'lon': e['lon'] ?? e['center']['lon'],
+          }
+      ];
+      double far(Map e) => Geolocator.distanceBetween(
+          p.latitude, p.longitude, e['lat'], e['lon']);
+      found.sort((a, b) => far(a).compareTo(far(b)));
+      if (!mounted) return;
+      setState(() {
+        _suggestions = found.take(10).toList();
+        _turn = found.isEmpty ? 'Không có $label trong 5 km' : '';
+      });
+    } catch (e) {
+      if (mounted) setState(() => _turn = 'Không tìm được: $e');
+    }
+  }
+
   void _search(String text) {
     _debounce?.cancel();
     if (text.trim().length < 3) {
